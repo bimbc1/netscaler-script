@@ -1,0 +1,171 @@
+# NetScaler cleanup and upgrade: two separate pipelines in one project.
+#
+# Build > Pipelines > Run pipeline, then pick PIPELINE:
+#   cleanup  ->  runner check, cleanup TEST, then a manual button for the REAL cleanup
+#   upgrade  ->  runner check, upgrade CHECK, manual button to CREATE the job,
+#                manual button to VERIFY after the window
+# Only the fields for the chosen pipeline need filling in.
+#
+# Runs on your own Windows GitLab runner (tag netscaler-win), using the same
+# Windows PowerShell that already runs these scripts by hand.
+# Set once, under Settings > CI/CD > Variables (Masked + Protected):
+#   NS_PASSWORD    appliance password   (cleanup pipeline)
+#   NSC_PASSWORD   Console password     (upgrade pipeline)
+# Nothing destructive happens on its own: deleting files and creating the
+# upgrade job are manual buttons, and each runs only if the step before passed.
+
+stages:
+  - check
+  - cleanup
+  - schedule
+  - verify
+
+variables:
+  PIPELINE:
+    value: "cleanup"
+    options: ["cleanup", "upgrade"]
+    description: "Which pipeline to run: cleanup or upgrade"
+  # ---- cleanup pipeline
+  APPLIANCES:
+    value: "10.150.10.101,10.150.10.102"
+    description: "CLEANUP: appliance IPs, comma separated (both nodes of each HA pair)"
+  NSLOG_KEEP:
+    value: "6"
+    description: "CLEANUP: how many /var/nslog archives to keep"
+  MIN_VAR_MB:
+    value: "1024"
+    description: "CLEANUP: /var free (MB) needed to PASS. 1024 for a routine cleanup; use 7168 when preparing for an upgrade."
+  TARGET_BUILD:
+    value: ""
+    description: "CLEANUP (optional): e.g. 14.1-73.58. Appliances already on it are skipped and stop the pipeline."
+  # ---- upgrade pipeline
+  CONSOLE:
+    value: "10.9.210.121"
+    description: "UPGRADE: NetScaler Console address"
+  PAIRS:
+    value: "10.150.10.101-10.150.10.102"
+    description: "UPGRADE: HA pairs as Console shows them (lowIP-highIP), comma separated"
+  IMAGE:
+    value: ""
+    description: "UPGRADE: image file name already on Console, e.g. build-14.1-73.58_lx_64.tgz"
+  JOB_NAME:
+    value: ""
+    description: "UPGRADE: name for the upgrade job in Console"
+  SCHEDULE:
+    value: ""
+    description: "UPGRADE: when the upgrade runs, runner's local time (Eastern), yyyy-MM-dd HH:mm"
+
+default:
+  tags: [netscaler-win]             # the tag you gave your own Windows runner
+  before_script:
+    - |
+      New-Item -ItemType Directory -Force -Path reports | Out-Null
+      Get-Date | Out-File -FilePath reports\job-started.txt   # so there is always a file to upload
+      $PSExe = (Get-Process -Id $PID).Path
+      Write-Host "Using PowerShell: $PSExe  (version $($PSVersionTable.PSVersion))"
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths: [reports/]
+
+workflow:
+  name: "NetScaler $PIPELINE"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web"'   # only when started by hand from Run pipeline
+    - when: never
+
+runner-check:
+  stage: check
+  script:
+    - |
+      Write-Host "== Time zone =="; Write-Host "$(Get-Date)  $((Get-TimeZone).Id)"
+      if ($env:PIPELINE -eq 'upgrade') { $targets = @($env:CONSOLE) } else { $targets = "$env:APPLIANCES" -split ',' }
+      Write-Host "== Can this runner reach port 443 on: $($targets -join ' ') =="
+      foreach ($ip in $targets) {
+        $ip = $ip.Trim(); if (-not $ip) { continue }
+        $c = New-Object Net.Sockets.TcpClient
+        try { $ok = $c.ConnectAsync($ip, 443).Wait(5000) } catch { $ok = $false } finally { $c.Close() }
+        if ($ok) { Write-Host "$ip  reachable" } else { Write-Host "$ip  NOT reachable" }
+      }
+
+# ================================================================ CLEANUP PIPELINE
+
+cleanup-test:
+  stage: check
+  rules:
+    - if: '$PIPELINE == "cleanup"'
+  script:
+    - |
+      if (-not $env:APPLIANCES)  { Write-Host "ERROR: APPLIANCES is empty"; exit 2 }
+      if (-not $env:NS_PASSWORD) { Write-Host "ERROR: CI/CD variable NS_PASSWORD is not set"; exit 2 }
+      $a = @('-Cli', '-Appliances', $env:APPLIANCES, '-KeepRunningBuild', '-ReportDir', 'reports')
+      if ($env:NSLOG_KEEP)   { $a += @('-NslogKeep', $env:NSLOG_KEEP) }
+      if ($env:MIN_VAR_MB)   { $a += @('-MinVarMB', $env:MIN_VAR_MB) }
+      if ($env:TARGET_BUILD) { $a += @('-TargetBuild', $env:TARGET_BUILD) }
+      & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\NetScalerCleanup.ps1 @a
+      exit $LASTEXITCODE
+
+cleanup-real:
+  stage: cleanup
+  needs: [cleanup-test]
+  rules:
+    - if: '$PIPELINE == "cleanup"'
+      when: manual                     # click after reading the test report
+      allow_failure: false
+  environment: { name: production }
+  script:
+    - |
+      if (-not $env:APPLIANCES)  { Write-Host "ERROR: APPLIANCES is empty"; exit 2 }
+      if (-not $env:NS_PASSWORD) { Write-Host "ERROR: CI/CD variable NS_PASSWORD is not set"; exit 2 }
+      $a = @('-Cli', '-Real', '-Appliances', $env:APPLIANCES, '-KeepRunningBuild', '-ReportDir', 'reports')
+      if ($env:NSLOG_KEEP)   { $a += @('-NslogKeep', $env:NSLOG_KEEP) }
+      if ($env:MIN_VAR_MB)   { $a += @('-MinVarMB', $env:MIN_VAR_MB) }
+      if ($env:TARGET_BUILD) { $a += @('-TargetBuild', $env:TARGET_BUILD) }
+      & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\NetScalerCleanup.ps1 @a
+      exit $LASTEXITCODE
+
+# ================================================================ UPGRADE PIPELINE
+
+upgrade-check:
+  stage: check
+  rules:
+    - if: '$PIPELINE == "upgrade"'
+  script:
+    - |
+      foreach ($v in 'CONSOLE', 'PAIRS', 'IMAGE') { if (-not [Environment]::GetEnvironmentVariable($v)) { Write-Host "ERROR: pipeline variable $v is empty"; exit 2 } }
+      if (-not $env:NSC_PASSWORD) { Write-Host "ERROR: CI/CD variable NSC_PASSWORD is not set"; exit 2 }
+      $a = @('-Cli', '-Action', 'Check', '-Console', $env:CONSOLE, '-Image', $env:IMAGE, '-Pairs', $env:PAIRS, '-ReportDir', 'reports')
+      & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\NetScalerUpgrade.ps1 @a
+      exit $LASTEXITCODE
+
+create-job:
+  stage: schedule
+  needs: [upgrade-check]
+  rules:
+    - if: '$PIPELINE == "upgrade"'
+      when: manual
+      allow_failure: false
+  environment: { name: production }
+  script:
+    - |
+      foreach ($v in 'CONSOLE', 'PAIRS', 'IMAGE', 'JOB_NAME', 'SCHEDULE') { if (-not [Environment]::GetEnvironmentVariable($v)) { Write-Host "ERROR: pipeline variable $v is empty"; exit 2 } }
+      if (-not $env:NSC_PASSWORD) { Write-Host "ERROR: CI/CD variable NSC_PASSWORD is not set"; exit 2 }
+      $a = @('-Cli', '-Action', 'Create', '-Console', $env:CONSOLE, '-Image', $env:IMAGE, '-Pairs', $env:PAIRS,
+             '-JobName', $env:JOB_NAME, '-Schedule', $env:SCHEDULE, '-Yes', '-ReportDir', 'reports')
+      & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\NetScalerUpgrade.ps1 @a
+      exit $LASTEXITCODE
+
+verify-upgrade:
+  stage: verify
+  needs: [create-job]
+  rules:
+    - if: '$PIPELINE == "upgrade"'
+      when: manual                     # click after the upgrade window
+  script:
+    - |
+      foreach ($v in 'CONSOLE', 'PAIRS', 'IMAGE') { if (-not [Environment]::GetEnvironmentVariable($v)) { Write-Host "ERROR: pipeline variable $v is empty"; exit 2 } }
+      if (-not $env:NSC_PASSWORD) { Write-Host "ERROR: CI/CD variable NSC_PASSWORD is not set"; exit 2 }
+      $a = @('-Cli', '-Action', 'Verify', '-Console', $env:CONSOLE, '-Image', $env:IMAGE, '-Pairs', $env:PAIRS, '-ReportDir', 'reports')
+      if ($env:JOB_NAME) { $a += @('-JobName', $env:JOB_NAME) }
+      & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\NetScalerUpgrade.ps1 @a
+      exit $LASTEXITCODE
